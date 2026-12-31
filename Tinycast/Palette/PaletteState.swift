@@ -71,6 +71,8 @@ final class PaletteState {
     private(set) var emojiGridZoomToken = UUID()
     private(set) var emojiGridZoom: EmojiGridZoom?
     var forceExpanded = false
+    /// True only once the window frame has settled at the compact bar's height and outset.
+    var compactBarReady = true
     /// The paste target, mirrored on every show; `prepare` resets the screen, not this.
     var pasteTarget: PasteTarget?
     /// Values typed into a row's inline argument fields, keyed by `argumentKey`.

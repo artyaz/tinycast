@@ -171,6 +171,14 @@ final class PaletteCoordinator {
         windowController.syncPaletteSize()
     }
 
+    func setFittedExpandedHeight(_ height: CGFloat?) {
+        windowController.setFittedExpandedHeight(height)
+    }
+
+    func finishPaletteResize() {
+        windowController.finishResizeAnimation()
+    }
+
     // MARK: - Dragging
 
     func beginPaletteDrag() {

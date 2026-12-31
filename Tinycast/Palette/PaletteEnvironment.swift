@@ -9,6 +9,20 @@ private struct InterfaceMetricsScope: ViewModifier {
     }
 }
 
+extension EnvironmentValues {
+    /// Drives the lightweight entrance of visible rows on expand or open; defaults to settled.
+    @Entry var paletteEntriesRevealed = true
+}
+
+/// Reports a dynamically sized expanded screen's scroll content height to `RootPaletteView`.
+struct PaletteFittedContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat? { nil }
+
+    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
+        value = nextValue() ?? value
+    }
+}
+
 extension View {
     /// Shared, so the ⌘K menu's own hosted hierarchy cannot drift from the palette's.
     func paletteEnvironment(_ core: AppCore) -> some View {

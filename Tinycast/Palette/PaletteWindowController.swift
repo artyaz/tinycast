@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import QuartzCore
 import QuickLookUI
 import SwiftUI
 
@@ -18,6 +19,12 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
     private var anchor: CGPoint?
     // The laid-out frame's inset, including during synchronous resize callbacks.
     private var renderingOutset: CGFloat = 0
+    /// Measured content height of a dynamically sized expanded screen; nil uses full panelHeight.
+    private var fittedExpandedHeight: CGFloat?
+    /// Active only during height transitions; nil at rest so idle has no display link.
+    private var resizeLink: CADisplayLink?
+    private var resizeSpring: PaletteHeightSpring?
+    private var resizePresentation: PalettePresentation?
     /// Live only between mouse-down and mouse-up on a drag handle; nil means a move was ours.
     private var drag: DragSession?
     private let dropGuides = PaletteDropGuideController()
@@ -62,8 +69,9 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
         Signposts.interval("PaletteWindowController.show") {
             core.palette.focusToken = UUID()
             let key = NSApp.keyWindow
+            let wasVisible = isVisible
             // A mode switch must keep the editor or app that held the caret at summon time.
-            if !isVisible || key !== panel {
+            if !wasVisible || key !== panel {
                 let frontmost = FrontmostApp.current
                 previousApp = frontmost == .current ? nil : frontmost
                 previousOwnWindow = key
@@ -75,12 +83,17 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
             if NSApp.modalWindow == nil { panel.level = .palette }
             // Open disarmed: a pointer already over a row must not highlight it.
             core.palette.disarmHoverHighlight(pointerAt: NSEvent.mouseLocation)
-            // Re-resolve the anchor now, then hold it so resizes never move the window.
-            anchor = nil
-            // Size and place before ordering front, so a compact summon never flashes.
-            positionPanel(panel)
-            // Flush first-mount layout off-screen, so the safe-area settle isn't visible.
-            panel.contentView?.layoutSubtreeIfNeeded()
+            if wasVisible {
+                syncPaletteSize()
+            } else {
+                // Re-resolve the anchor now, then hold it so resizes never move the window.
+                stopResizeAnimation()
+                anchor = nil
+                // Size and place before ordering front, so a compact summon never flashes.
+                positionPanel(panel)
+                // Flush first-mount layout off-screen, so the safe-area settle isn't visible.
+                panel.contentView?.layoutSubtreeIfNeeded()
+            }
             core.inputSourceSwitcher.beginSession(
                 preferredInputSourceID: core.settings.autoSwitchInputSourceID)
             // Events go stale while the palette is closed, and the countdown only ticks while up.
@@ -100,6 +113,7 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
 
     // Isolated so teardown may touch the main-actor monitor; the block is already weak.
     isolated deinit {
+        stopResizeAnimation()
         if let keyDownMonitor { NSEvent.removeMonitor(keyDownMonitor) }
     }
 
@@ -161,6 +175,8 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
     }
 
     func hide(restoreFocus: Bool) {
+        stopResizeAnimation()
+        fittedExpandedHeight = nil
         previousTarget = nil
         NotesPanel.refusesInheritedKey = previousOwnWindow?.isVisible != true
         panel?.orderOut(nil)
@@ -280,7 +296,7 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
 
     /// A drag re-anchors the session, so the next resize grows from where the user left it.
     func windowDidMove(_ notification: Notification) {
-        guard let panel else { return }
+        guard let panel, resizeLink == nil else { return }
         let moved = PalettePlacement.anchor(of: panel.frame, outset: renderingOutset)
         guard moved != anchor else { return }
         guard drag != nil else { anchor = moved; return }
@@ -316,6 +332,7 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
 
     /// A press on a drag handle passed the slop that makes it a drag; the guides follow the move.
     func beginDrag() {
+        finishResizeAnimation()
         guard let panel, let screen = panel.screen ?? targetScreen() else { return }
         let home = defaultAnchor(on: screen)
         let current = PalettePlacement.anchor(of: panel.frame, outset: renderingOutset)
@@ -517,26 +534,161 @@ final class PaletteWindowController: NSObject, NSWindowDelegate {
         return panel
     }
 
+    /// Updates the desired height for a dynamically sized expanded list and springs to it.
+    func setFittedExpandedHeight(_ height: CGFloat?) {
+        let normalized = height.map { $0.rounded(.up) }
+        guard normalized != fittedExpandedHeight else { return }
+        let presentation = core.paletteCoordinator.presentation
+        let previousHeight = presentation.height(
+            in: metrics, fittedContentHeight: fittedExpandedHeight)
+        fittedExpandedHeight = normalized
+        let nextHeight = presentation.height(in: metrics, fittedContentHeight: fittedExpandedHeight)
+        if presentation == .expanded, abs(nextHeight - previousHeight) > 0.5 {
+            syncPaletteSize()
+        }
+    }
+
     /// Resize to the given state, top edge anchored; applied even while hidden.
     func syncPaletteSize() {
         guard let panel else { return }
+        let presentation = core.paletteCoordinator.presentation
+        let targetHeight = presentation.height(in: metrics, fittedContentHeight: fittedExpandedHeight)
+        let currentHeight = panel.frame.height - renderingOutset * 2
+        if let existing = resizeSpring, abs(existing.target - targetHeight) <= 1.5,
+            resizePresentation == presentation
+        {
+            return
+        }
+        let shouldAnimate =
+            panel.isVisible && drag == nil && Motion.isEnabled
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            && abs(currentHeight - targetHeight) > 1.5
+        guard shouldAnimate, let anchor = resolveAnchor() else {
+            stopResizeAnimation()
+            positionPanel(panel)
+            return
+        }
+        let retractingToBar = presentation == .compactBar
+        // Keep outset at 0 during animated transitions so the header stays locked to the anchor.
+        if renderingOutset != 0 {
+            renderingOutset = 0
+            applyHeight(currentHeight, at: anchor, to: panel)
+        }
+        if retractingToBar {
+            // Flush the unmounted list before the first shrinking frame moves the bottom edge up.
+            panel.contentView?.layoutSubtreeIfNeeded()
+        }
+        let previousPresentation = resizePresentation
+        resizePresentation = presentation
+        core.palette.compactBarReady = false
+        let now = CACurrentMediaTime()
+        // Expanded grow/shrink uses the bouncy spring; compact retractions settle tighter.
+        let useExpandSpring = presentation == .expanded
+        let response =
+            useExpandSpring ? Theme.PaletteMotion.expandResponse : Theme.PaletteMotion.collapseResponse
+        let damping =
+            useExpandSpring ? Theme.PaletteMotion.expandDamping : Theme.PaletteMotion.collapseDamping
+        if let existing = resizeSpring {
+            if retractingToBar {
+                // Clamp inherited velocity so mid-expand or shrinking lists visibly retract.
+                let current = existing.sample(at: now)
+                let velocity = min(200, max(-350, current.velocity))
+                resizeSpring = PaletteHeightSpring(
+                    from: currentHeight, to: targetHeight, velocity: velocity,
+                    at: now, response: response, dampingFraction: damping)
+            } else if previousPresentation != presentation {
+                // Reversing presentation after a held tick: anchor to the actual on-screen height.
+                let current = existing.sample(at: now)
+                resizeSpring = PaletteHeightSpring(
+                    from: currentHeight, to: targetHeight, velocity: current.velocity,
+                    at: now, response: response, dampingFraction: damping)
+            } else {
+                resizeSpring = existing.retargeted(
+                    to: targetHeight, at: now, response: response, dampingFraction: damping)
+            }
+        } else {
+            resizeSpring = PaletteHeightSpring(
+                from: currentHeight, to: targetHeight, at: now,
+                response: response, dampingFraction: damping)
+        }
+        startResizeDisplayLink(for: panel)
+    }
+
+    /// Snap any in-flight height spring to its target before measuring the panel frame for a child.
+    func finishResizeAnimation() {
+        guard resizeSpring != nil, let panel else { return }
+        stopResizeAnimation()
         positionPanel(panel)
     }
 
     /// A new width invalidates the placement the cached anchor encoded, so re-resolve it.
     func applyInterfaceSize() {
+        stopResizeAnimation()
         anchor = nil
-        syncPaletteSize()
+        guard let panel else { return }
+        positionPanel(panel)
+    }
+
+    private func startResizeDisplayLink(for panel: NSPanel) {
+        guard resizeLink == nil else { return }
+        let link = panel.displayLink(target: self, selector: #selector(stepResizeAnimation(_:)))
+        link.add(to: .main, forMode: .common)
+        resizeLink = link
+    }
+
+    private func stopResizeAnimation() {
+        resizeLink?.invalidate()
+        resizeLink = nil
+        resizeSpring = nil
+        resizePresentation = nil
+    }
+
+    @objc private func stepResizeAnimation(_ link: CADisplayLink) {
+        guard let panel, panel.isVisible, let spring = resizeSpring, let anchor else {
+            stopResizeAnimation()
+            return
+        }
+        guard Motion.isEnabled, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            stopResizeAnimation()
+            positionPanel(panel)
+            return
+        }
+        // Presentation flipped before SwiftUI's observer ran; hold so a stale spring never snaps.
+        guard core.paletteCoordinator.presentation == resizePresentation else { return }
+        let sample = spring.sample(at: link.targetTimestamp)
+        let handoffToBar = resizePresentation == .compactBar && sample.value <= spring.target + 0.5
+        if sample.isSettled || handoffToBar {
+            stopResizeAnimation()
+            positionPanel(panel)
+            panel.invalidateShadow()
+            return
+        }
+        applyHeight(max(metrics.size.compactHeight, sample.value), at: anchor, to: panel)
+    }
+
+    private func applyHeight(_ height: CGFloat, at anchor: CGPoint, to panel: NSPanel) {
+        let size = CGSize(width: metrics.size.panelWidth, height: height.rounded())
+        let frame = PalettePlacement.frame(at: anchor, size: size, outset: renderingOutset)
+        guard frame != panel.frame else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        panel.setFrame(frame, display: true)
+        CATransaction.commit()
     }
 
     /// Size to height and place against the session anchor, so the list grows downward.
     private func positionPanel(_ panel: NSPanel) {
         guard let anchor = resolveAnchor() else { return }
         let presentation = core.paletteCoordinator.presentation
-        let size = CGSize(width: metrics.size.panelWidth, height: presentation.height(in: metrics))
+        core.palette.compactBarReady = presentation == .compactBar
+        let height = presentation.height(in: metrics, fittedContentHeight: fittedExpandedHeight)
+        let size = CGSize(width: metrics.size.panelWidth, height: height)
         renderingOutset = presentation.renderingOutset
         let frame = PalettePlacement.frame(at: anchor, size: size, outset: renderingOutset)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         panel.setFrame(frame, display: true)
+        CATransaction.commit()
     }
 
     /// The display to anchor to; never `NSScreen.main`, which follows the focused window.

@@ -297,8 +297,13 @@ reserves the header height in its content and ignores the top safe area so the s
 sees a row that fits. Expanded content accounts for that same inset below the search field.
 At the standard interface size, widgets start 56 points from the top in both modes. Launcher
 headings and extension lists and grids start at 54 points so the text lines up visually with the
-cards. Widgets and search results switch without a fade. The window grows down while the search
-field stays in place.
+cards. Widgets stay anchored without fading while the panel height springs downward (`PaletteHeightSpring`)
+and the newly revealed rows cascade into place (`Theme.PaletteMotion`), with the search field staying
+in place throughout. While expanded on root search, the panel shrinks and regrows on the same spring
+to fit fewer entries (clamped between a minimum content floor and `panelHeight`), and visible rows
+re-animate as typing changes the results. Collapsing back to compact widgets or the compact bar
+smoothly retracts upward before `CompactBar` buds its shortcut buttons out. Both motions bypass
+animation when **Show animations** is off or Reduce Motion is enabled.
 ↑ selects the first card in place. The Actions menu opens below the
 short panel and stays inside the visible display.
 

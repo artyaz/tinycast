@@ -234,6 +234,8 @@ final class PalettePanel: NSPanel, AnimatedPanel {
 
         let hosting = NSHostingView(rootView: rootView)
         hosting.wantsLayer = true
+        // Anchor backing layers top-left so shrinking bottom edge never shifts content up.
+        hosting.layerContentsPlacement = .topLeft
         // The controller owns the frame; without this the top edge drifts on the swap.
         hosting.sizingOptions = []
         contentView = hosting

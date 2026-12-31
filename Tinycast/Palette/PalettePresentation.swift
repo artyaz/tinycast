@@ -16,13 +16,22 @@ enum PalettePresentation {
 
     var renderingOutset: CGFloat { self == .compactBar ? Theme.Size.paletteGlassOutset : 0 }
 
-    func height(in metrics: InterfaceMetrics) -> CGFloat {
+    func height(in metrics: InterfaceMetrics, fittedContentHeight: CGFloat? = nil) -> CGFloat {
         switch self {
-        case .compactBar: metrics.size.compactHeight
+        case .compactBar:
+            return metrics.size.compactHeight
         case .compactWidgets:
-            metrics.widgetTopInset(includesHeader: true)
+            return metrics.widgetTopInset(includesHeader: true)
                 + metrics.size.widgetRowHeight + metrics.spacing.md
-        case .expanded: metrics.size.panelHeight
+        case .expanded:
+            guard let fittedContentHeight else { return metrics.size.panelHeight }
+            let chrome =
+                metrics.size.headerHeight + metrics.size.headerPadding
+                + metrics.size.bottomBarHeight
+            let floor = chrome + metrics.scaled(Theme.Size.expandedMinContentHeight)
+            return min(
+                metrics.size.panelHeight,
+                max(floor, (chrome + fittedContentHeight).rounded(.up)))
         }
     }
 
