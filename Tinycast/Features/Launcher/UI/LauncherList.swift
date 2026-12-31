@@ -5,6 +5,8 @@ import SwiftUI
 struct LauncherList: View {
 
     @Environment(\.metrics) private var metrics
+    @Environment(\.paletteEntriesRevealed) private var entriesRevealed
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let results: [AppEntry]
     /// The flat row id the screen has selected, not an entry id: a fallback can repeat a result.
     let selectedRowID: String?
@@ -31,6 +33,11 @@ struct LauncherList: View {
     /// The `Use "…" with` section, always last; nil when nothing is typed.
     var fallbacks: FallbackSection?
     @Environment(RunningAppsMonitor.self) private var runningApps
+    /// Measured scroll content height reported upward so the expanded panel shrinks to fit.
+    @State private var measuredContentHeight: CGFloat?
+    /// Last settled top-viewport row IDs (at most `maxStaggeredRows`) for live typing diffs.
+    @State private var previousVisibleIDs: [String] = []
+    @State private var activeUpdateStaggers: [String: Int] = [:]
 
     /// What the fallback section draws and where its rows go, addressed by position.
     struct FallbackSection {
@@ -162,6 +169,12 @@ struct LauncherList: View {
 
     var body: some View {
         let rows = rows
+        let visibleIDs = Array(rows.prefix(Theme.PaletteMotion.maxStaggeredRows).map(\.id))
+        let isPendingUpdate =
+            entriesRevealed && Motion.isEnabled && !reduceMotion && visibleIDs != previousVisibleIDs
+        let staggers =
+            isPendingUpdate
+            ? Self.updateStaggers(from: previousVisibleIDs, to: visibleIDs) : activeUpdateStaggers
         let topPadding =
             widgetSlots.isEmpty
             ? metrics.collectionTopInset(firstIsSection: true)
@@ -171,6 +184,10 @@ struct LauncherList: View {
                 && fallbacks == nil
             {
                 EmptyResults(text: String(localized: "No apps found"))
+                    .preference(
+                        key: PaletteFittedContentHeightKey.self,
+                        value: widgetsOnly
+                            ? nil : metrics.scaled(Theme.Size.expandedEmptyContentHeight))
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -184,61 +201,13 @@ struct LauncherList: View {
                                 .selectionFrame(selectedWidget != nil)
                                 .transition(.identity)
                             }
-                            ForEach(rows) { row in
-                                switch row {
-                                case .header(let title):
-                                    SectionHeader(title: title, isFirst: row.id == rows.first?.id)
-                                        .transition(.identity)
-                                case .fallbackHeader(let title):
-                                    SectionHeader(
-                                        title: title, isFirst: row.id == rows.first?.id,
-                                        configure: fallbacks?.onConfigure,
-                                        configureHelp: String(localized: "Configure Fallbacks…"))
-                                case .card(let card):
-                                    LeadCardView(card: card, selected: cardSelected)
-                                        .contentShape(Rectangle())
-                                        .onTapGesture(perform: onActivateCard)
-                                        .onRightClick(perform: onCardActions)
-                                        .padding(.bottom, metrics.spacing.xs)
-                                        .selectionFrame(cardSelected)
-                                case .app(let app):
-                                    AppRow(
-                                        app: app,
-                                        selected: app.id == selectedRowID,
-                                        running: runningApps.isRunning(app),
-                                        slot: nil
-                                    )
-                                    .contentShape(Rectangle())
-                                    .onRowTap(drag: drag(for: app)) { onActivate(app) }
-                                    .onRightClick { onActions(app) }
-                                    .selectionFrame(app.id == selectedRowID)
-                                case .favorite(let favorite, let index):
-                                    favoriteRow(favorite, index: index)
-                                        .contentShape(Rectangle())
-                                        .onRowTap(drag: drag(for: favorite)) { onActivateFavorite(index) }
-                                        .onRightClick { onFavoriteActions(index) }
-                                        .selectionFrame(favorite.id == selectedRowID)
-                                case .file(let result, let index):
-                                    FileSearchRow(
-                                        result: result, selected: row.id == selectedRowID,
-                                        showsLocation: true
-                                    )
-                                    .contentShape(Rectangle())
-                                    .onRowTap(drag: result.rowDrag(dropped: onDropped)) {
-                                        files?.onActivate(index)
-                                    }
-                                    .onRightClick { files?.onActions(index) }
-                                    .selectionFrame(row.id == selectedRowID)
-                                case .fallback(let app, let index):
-                                    AppRow(
-                                        app: app, selected: row.id == selectedRowID, running: false,
-                                        slot: nil
-                                    )
-                                    .contentShape(Rectangle())
-                                    .onTapGesture { fallbacks?.onActivate(index) }
-                                    .onRightClick { fallbacks?.onActions(index) }
-                                    .selectionFrame(row.id == selectedRowID)
-                                }
+                            ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                                rowContent(row, isFirst: row.id == rows.first?.id)
+                                    .modifier(
+                                        PaletteRowEntrance(
+                                            index: index, revealed: entriesRevealed,
+                                            updateSettled: !isPendingUpdate,
+                                            updateStagger: staggers[row.id]))
                             }
                         }
                         .padding(.horizontal, metrics.spacing.md)
@@ -246,6 +215,12 @@ struct LauncherList: View {
                         .padding(.bottom, metrics.spacing.md)
                         .hideNativeScrollers()
                         .scrollOriginAnchor()
+                    }
+                    .onScrollGeometryChange(for: CGFloat.self) { geo in
+                        geo.contentSize.height.rounded(.up)
+                    } action: { _, height in
+                        guard height > 0, height != measuredContentHeight else { return }
+                        measuredContentHeight = height
                     }
                     .scrollBounceBehavior(widgetsOnly ? .basedOnSize : .automatic, axes: .vertical)
                     .edgeDissolve()
@@ -256,8 +231,108 @@ struct LauncherList: View {
                     )
                     // Count the compact header in the content so the edge fade sees the whole row.
                     .ignoresSafeArea(.container, edges: widgetsOnly ? .top : [])
+                    .preference(
+                        key: PaletteFittedContentHeightKey.self,
+                        value: widgetsOnly ? nil : measuredContentHeight)
                 }
             }
+        }
+        .onChange(of: entriesRevealed) { _, revealed in
+            if !revealed { activeUpdateStaggers = [:] }
+        }
+        .task(id: visibleIDs) {
+            await settleVisibleRowChanges(visibleIDs)
+        }
+    }
+
+    /// Commits one frame of starting transforms for live typing diffs, then springs rows into place.
+    private func settleVisibleRowChanges(_ visibleIDs: [String]) async {
+        guard entriesRevealed, Motion.isEnabled, !reduceMotion else {
+            previousVisibleIDs = visibleIDs
+            activeUpdateStaggers = [:]
+            return
+        }
+        guard visibleIDs != previousVisibleIDs else { return }
+        let staggers = Self.updateStaggers(from: previousVisibleIDs, to: visibleIDs)
+        guard !staggers.isEmpty else {
+            activeUpdateStaggers = [:]
+            previousVisibleIDs = visibleIDs
+            return
+        }
+        try? await Task.sleep(for: .milliseconds(16))
+        guard !Task.isCancelled else { return }
+        activeUpdateStaggers = staggers
+        previousVisibleIDs = visibleIDs
+    }
+
+    /// Staggers newly appearing or repositioned rows; rows at the same index stay still.
+    static func updateStaggers(from oldIDs: [String], to newIDs: [String]) -> [String: Int] {
+        var staggers: [String: Int] = [:]
+        staggers.reserveCapacity(newIDs.count)
+        var order = 0
+        for (index, id) in newIDs.enumerated() {
+            guard index >= oldIDs.count || oldIDs[index] != id else { continue }
+            staggers[id] = order
+            order += 1
+        }
+        return staggers
+    }
+
+    @ViewBuilder
+    private func rowContent(_ row: Row, isFirst: Bool) -> some View {
+        switch row {
+        case .header(let title):
+            SectionHeader(title: title, isFirst: isFirst)
+                .transition(.identity)
+        case .fallbackHeader(let title):
+            SectionHeader(
+                title: title, isFirst: isFirst,
+                configure: fallbacks?.onConfigure,
+                configureHelp: String(localized: "Configure Fallbacks…"))
+        case .card(let card):
+            LeadCardView(card: card, selected: cardSelected)
+                .contentShape(Rectangle())
+                .onTapGesture(perform: onActivateCard)
+                .onRightClick(perform: onCardActions)
+                .padding(.bottom, metrics.spacing.xs)
+                .selectionFrame(cardSelected)
+        case .app(let app):
+            AppRow(
+                app: app,
+                selected: app.id == selectedRowID,
+                running: runningApps.isRunning(app),
+                slot: nil
+            )
+            .contentShape(Rectangle())
+            .onRowTap(drag: drag(for: app)) { onActivate(app) }
+            .onRightClick { onActions(app) }
+            .selectionFrame(app.id == selectedRowID)
+        case .favorite(let favorite, let index):
+            favoriteRow(favorite, index: index)
+                .contentShape(Rectangle())
+                .onRowTap(drag: drag(for: favorite)) { onActivateFavorite(index) }
+                .onRightClick { onFavoriteActions(index) }
+                .selectionFrame(favorite.id == selectedRowID)
+        case .file(let result, let index):
+            FileSearchRow(
+                result: result, selected: row.id == selectedRowID,
+                showsLocation: true
+            )
+            .contentShape(Rectangle())
+            .onRowTap(drag: result.rowDrag(dropped: onDropped)) {
+                files?.onActivate(index)
+            }
+            .onRightClick { files?.onActions(index) }
+            .selectionFrame(row.id == selectedRowID)
+        case .fallback(let app, let index):
+            AppRow(
+                app: app, selected: row.id == selectedRowID, running: false,
+                slot: nil
+            )
+            .contentShape(Rectangle())
+            .onTapGesture { fallbacks?.onActivate(index) }
+            .onRightClick { fallbacks?.onActions(index) }
+            .selectionFrame(row.id == selectedRowID)
         }
     }
 
@@ -289,6 +364,69 @@ struct LauncherList: View {
         return RowDrag(
             item: { .file(app.url, image: IconCache.cached(app.iconSource, fileURL: app.url)) },
             dropped: onDropped)
+    }
+}
+
+/// GPU-only entrance and live-typing settle for visible rows; scrolled rows appear at once.
+private struct PaletteRowEntrance: ViewModifier {
+    let index: Int
+    let revealed: Bool
+    let updateSettled: Bool
+    let updateStagger: Int?
+    @Environment(\.metrics) private var metrics
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        let canAnimate =
+            index < Theme.PaletteMotion.maxStaggeredRows && Motion.isEnabled && !reduceMotion
+        let state = visualState(canAnimate: canAnimate)
+        content
+            .animation(state.opacityAnimation) {
+                $0.opacity(state.opacity)
+            }
+            .animation(state.transformAnimation) {
+                $0.offset(y: state.offsetY)
+                    .scaleEffect(state.scale, anchor: .top)
+            }
+    }
+
+    private struct VisualState {
+        let opacity: Double
+        let offsetY: CGFloat
+        let scale: CGFloat
+        let opacityAnimation: Animation?
+        let transformAnimation: Animation?
+    }
+
+    private func visualState(canAnimate: Bool) -> VisualState {
+        guard canAnimate else {
+            return VisualState(
+                opacity: 1, offsetY: 0, scale: 1, opacityAnimation: nil, transformAnimation: nil)
+        }
+        if !revealed {
+            return VisualState(
+                opacity: 0, offsetY: -metrics.scaled(Theme.PaletteMotion.entryOffset),
+                scale: Theme.PaletteMotion.entryScale,
+                opacityAnimation: nil, transformAnimation: nil)
+        }
+        if !updateSettled, updateStagger != nil {
+            return VisualState(
+                opacity: 0, offsetY: -metrics.scaled(Theme.PaletteMotion.updateOffset),
+                scale: Theme.PaletteMotion.updateScale,
+                opacityAnimation: nil, transformAnimation: nil)
+        }
+        if let updateStagger {
+            let delay = Theme.PaletteMotion.updateStagger * Double(updateStagger)
+            return VisualState(
+                opacity: 1, offsetY: 0, scale: 1,
+                opacityAnimation: Theme.PaletteMotion.updateOpacity.delay(delay),
+                transformAnimation: Theme.PaletteMotion.updateSpring.delay(delay))
+        }
+        let delay = Theme.PaletteMotion.entryStagger * Double(index)
+        return VisualState(
+            opacity: 1, offsetY: 0, scale: 1,
+            opacityAnimation: Theme.PaletteMotion.entryOpacity.delay(delay),
+            transformAnimation: Theme.PaletteMotion.entrySpring.delay(delay))
     }
 }
 

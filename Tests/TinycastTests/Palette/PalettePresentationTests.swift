@@ -70,5 +70,23 @@ extension PaletteSuite {
             #expect(PalettePresentation.compactBar.renderingOutset == Theme.Size.paletteGlassOutset)
             #expect(PalettePresentation.expanded.height(in: metrics) == metrics.size.panelHeight)
         }
+
+        @Test(arguments: InterfaceSize.allCases)
+        func expandedHeightShrinksToFitShortListsBetweenFloorAndCeiling(_ size: InterfaceSize) {
+            let metrics = size.metrics
+            let chrome =
+                metrics.size.headerHeight + metrics.size.headerPadding
+                + metrics.size.bottomBarHeight
+            let dissolveBands = chrome + metrics.scaled(32) + metrics.scaled(28)
+            let floor = PalettePresentation.expanded.height(in: metrics, fittedContentHeight: 10)
+            let fitted = PalettePresentation.expanded.height(in: metrics, fittedContentHeight: 140)
+            let capped = PalettePresentation.expanded.height(in: metrics, fittedContentHeight: 900)
+
+            #expect(floor > dissolveBands)
+            #expect(floor == chrome + metrics.scaled(Theme.Size.expandedMinContentHeight))
+            #expect(fitted == chrome + 140)
+            #expect(fitted < metrics.size.panelHeight)
+            #expect(capped == metrics.size.panelHeight)
+        }
     }
 }

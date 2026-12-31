@@ -26,6 +26,7 @@ struct RootPaletteView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(\.metrics) private var metrics
     @Environment(\.openURL) private var openURL
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var searchFocused: Bool
     /// Kept apart from the search field's own focus. See docs/features/palette.md.
     @FocusState private var argumentFocused: String?
@@ -45,9 +46,23 @@ struct RootPaletteView: View {
     /// The pending scroll request; modes are exclusive, so one piece of state serves all.
     @State private var scroll = ScrollIntent(kind: .top)
     @State private var compactSelection = CompactBarSelection()
+    /// Flips true one frame after expand or open so visible entries cascade in without a flash.
+    @State private var entriesRevealed = false
+    /// Measured scroll-content height of a dynamically sized expanded list; nil keeps full height.
+    @State private var fittedContentHeight: CGFloat?
 
     private var presentation: PalettePresentation { core.paletteCoordinator.presentation }
     private var isCollapsed: Bool { presentation != .expanded }
+    private var showsCompactBarChrome: Bool {
+        presentation == .compactBar && vm.compactBarReady
+    }
+    private var animatesReveal: Bool { Motion.isEnabled && !reduceMotion }
+    private var effectiveEntriesRevealed: Bool { !animatesReveal || entriesRevealed }
+
+    private struct RevealPhase: Equatable {
+        let isVisible: Bool
+        let isCollapsed: Bool
+    }
 
     private var canActOnSelection: Bool {
         switch presentation {
@@ -328,8 +343,10 @@ struct RootPaletteView: View {
         // Resolve the screen once per render, so the flat index can't drift from the rows.
         let screen = screen
         let count = screen.rows.count
-        let bareWindow = presentation == .compactBar
-        let renderingOutset = presentation.renderingOutset
+        let bareWindow = showsCompactBarChrome
+        let renderingOutset: CGFloat = bareWindow ? Theme.Size.paletteGlassOutset : 0
+        let expandedHeight = presentation.height(
+            in: metrics, fittedContentHeight: fittedContentHeight)
         let sel = vm.clampedSelection(rowCount: count)
         let canAct = count > 0 || screen.actsWithoutRows
         let pillLabel = canAct && screen.hasPrimaryAction(at: sel) ? screen.primaryActionTitle : nil
@@ -338,16 +355,36 @@ struct RootPaletteView: View {
         return keyHandlers(
             stateObservers(
                 Group {
-                    if bareWindow {
+                    if presentation == .compactBar {
                         Color.clear
                     } else {
-                        screen.body(selection: sel, scroll: scroll)
+                        screenContent(screen: screen, selection: sel)
                     }
                 }
+                .environment(\.paletteEntriesRevealed, effectiveEntriesRevealed)
                 .safeAreaInset(edge: .top, spacing: 0) { header }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if !isCollapsed {
-                        bottomBar(
+                        Color.clear
+                            .frame(height: metrics.size.bottomBarHeight)
+                            .allowsHitTesting(false)
+                    }
+                }
+                // Keep expanded lists at target height while springing so EdgeDissolve stays valid.
+                .frame(
+                    maxWidth: .infinity,
+                    minHeight: isCollapsed ? nil : expandedHeight,
+                    maxHeight: .infinity,
+                    alignment: .top
+                )
+                // Accept any animated window height without centering the taller list inside it.
+                .frame(
+                    minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity,
+                    alignment: .top
+                )
+                .overlay(alignment: .bottom) {
+                    if !isCollapsed {
+                        animatedBottomBar(
                             pillLabel: pillLabel,
                             formPrimaryShortcut: screen.hidesSearchField && screen.actsWithoutRows,
                             primaryActionEnabled: screen.isPrimaryActionEnabled(at: sel),
@@ -364,8 +401,6 @@ struct RootPaletteView: View {
                         installHeaderArrowHandler(in: $0)
                     }
                 )
-                // The window's frame is the size source, so the glass and clip stay matched.
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .background(bareWindow ? .clear : Theme.Colors.panelScrim)
                 // Square, as rounded glass feathers its edge; the clip alone cuts a crisp corner.
                 .background {
@@ -390,6 +425,14 @@ struct RootPaletteView: View {
                     .inset(by: -renderingOutset)))
         )
         .padding(renderingOutset)
+        .onPreferenceChange(PaletteFittedContentHeightKey.self) { height in
+            let next = isCollapsed ? nil : height
+            fittedContentHeight = next
+            core.paletteCoordinator.setFittedExpandedHeight(next)
+        }
+        .task(id: RevealPhase(isVisible: vm.isVisible, isCollapsed: isCollapsed)) {
+            await followRevealPhase()
+        }
         .onChange(of: widgetMenuSource(for: screen)) { old, new in
             if old != nil, widgetActions != nil, new != old { closeMenus() }
         }
@@ -406,6 +449,65 @@ struct RootPaletteView: View {
             }
             scroll = ScrollIntent(kind: .follow)
         }
+    }
+
+    private func screenContent(screen: any PaletteScreen, selection: Int) -> some View {
+        let body = screen.body(selection: selection, scroll: scroll)
+        let animate = animatesReveal && vm.mode != .launcher
+        let shown = !animate || effectiveEntriesRevealed
+        return
+            body
+            .animation(animate && shown ? Theme.PaletteMotion.screenOpacity : nil) {
+                $0.opacity(shown ? 1 : 0)
+            }
+            .animation(animate && shown ? Theme.PaletteMotion.screenSpring : nil) {
+                $0.offset(y: shown ? 0 : -metrics.scaled(Theme.PaletteMotion.screenOffset))
+                    .scaleEffect(shown ? 1 : Theme.PaletteMotion.screenScale, anchor: .top)
+            }
+    }
+
+    private func animatedBottomBar(
+        pillLabel: String?, formPrimaryShortcut: Bool, primaryActionEnabled: Bool,
+        destructivePrimary: Bool, showActions: Bool
+    ) -> some View {
+        let animate = animatesReveal
+        let shown = effectiveEntriesRevealed
+        let delay = Theme.PaletteMotion.bottomBarDelay
+        return bottomBar(
+            pillLabel: pillLabel, formPrimaryShortcut: formPrimaryShortcut,
+            primaryActionEnabled: primaryActionEnabled, destructivePrimary: destructivePrimary,
+            showActions: showActions
+        )
+        .animation(animate && shown ? Theme.PaletteMotion.bottomBarOpacity.delay(delay) : nil) {
+            $0.opacity(shown ? 1 : 0)
+        }
+        .animation(animate && shown ? Theme.PaletteMotion.bottomBarSpring.delay(delay) : nil) {
+            $0.scaleEffect(shown ? 1 : Theme.PaletteMotion.bottomBarScale, anchor: .bottom)
+                .offset(y: shown ? 0 : -metrics.scaled(Theme.PaletteMotion.bottomBarOffset))
+        }
+    }
+
+    /// Commits frame 0 hidden, then flips revealed so rows cascade in; parks only after hide fades.
+    private func followRevealPhase() async {
+        guard vm.isVisible else {
+            try? await Task.sleep(for: .seconds(Motion.duration(Theme.PaletteMotion.resetAfterHide)))
+            guard !Task.isCancelled else { return }
+            withTransaction(\.disablesAnimations, true) { entriesRevealed = false }
+            return
+        }
+        guard !isCollapsed else {
+            withTransaction(\.disablesAnimations, true) { entriesRevealed = false }
+            return
+        }
+        guard animatesReveal else {
+            entriesRevealed = true
+            return
+        }
+        guard !entriesRevealed else { return }
+        // One frame lets SwiftUI commit the starting state before starting the spring cascade.
+        try? await Task.sleep(for: .milliseconds(16))
+        guard !Task.isCancelled else { return }
+        entriesRevealed = true
     }
 
     private func widgetMenuSource(for screen: any PaletteScreen) -> WidgetCoordinator.MenuSource? {
@@ -549,6 +651,10 @@ struct RootPaletteView: View {
             .onChange(of: presentation) {
                 if widgetActions != nil { closeMenus() }
                 resetCompactSelection()
+                if isCollapsed {
+                    fittedContentHeight = nil
+                    core.paletteCoordinator.setFittedExpandedHeight(nil)
+                }
                 core.paletteCoordinator.syncPaletteSize()
             }
     }
@@ -774,7 +880,7 @@ struct RootPaletteView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             // Behind the row, which a glass container would otherwise paint over.
             .background(alignment: .topLeading) {
-                if presentation == .compactBar {
+                if showsCompactBarChrome {
                     CompactBar(
                         commands: compactCommands, selection: compactSelection.command,
                         onRun: runCompactCommand, onSettled: { hostWindow?.invalidateShadow() })
@@ -801,6 +907,7 @@ struct RootPaletteView: View {
         guard presentation == .compactBar, vm.query.isEmpty, !vm.isComposing, !menuOpen,
             modifiers.isDisjoint(with: [.command, .control, .option, .shift])
         else { return false }
+        if !vm.compactBarReady { core.paletteCoordinator.finishPaletteResize() }
         compactSelection.move(by: step, commands: compactCommands)
         return true
     }
@@ -819,7 +926,7 @@ struct RootPaletteView: View {
 
     /// Where the compact capsule ends beside its buttons.
     private var compactCapsuleWidth: CGFloat? {
-        guard presentation == .compactBar else { return nil }
+        guard showsCompactBarChrome else { return nil }
         return CompactBarGeometry(metrics: metrics, count: compactCommands.count)
             .capsuleWidth(revealed: true)
     }
@@ -905,12 +1012,12 @@ struct RootPaletteView: View {
             if isCollapsed { UpdatePill() }
             // The slack above and below, so the pill stays concentric with the capsule.
             headerGutter(
-                width: presentation == .compactBar ? metrics.size.headerPadding : metrics.spacing.md * 2)
+                width: showsCompactBarChrome ? metrics.size.headerPadding : metrics.spacing.md * 2)
         }
         // Identical metrics in both states, so typing can't move the search bar.
         .frame(height: metrics.size.headerHeight)
         .padding(.top, metrics.size.headerPadding)
-        .padding(.bottom, presentation == .compactBar ? metrics.size.headerPadding : 0)
+        .padding(.bottom, showsCompactBarChrome ? metrics.size.headerPadding : 0)
         .frame(maxWidth: .infinity)
     }
 
@@ -1281,6 +1388,7 @@ struct RootPaletteView: View {
         }
         let view = content.view(corner)
         if presenting, let hostWindow {
+            core.paletteCoordinator.finishPaletteResize()
             menuPanel.show(
                 view, corner: corner, parent: hostWindow, core: core,
                 onKeyDown: handleMenuPanelKey, onDismiss: closeMenus)

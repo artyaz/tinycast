@@ -108,6 +108,10 @@ enum Theme {
         static let headerPadding: CGFloat = 10
         static let compactHeight: CGFloat = headerHeight + headerPadding * 2
         static let widgetRowHeight: CGFloat = 64
+        /// Minimum list-area height when expanded, above EdgeDissolve's combined fade bands.
+        static let expandedMinContentHeight: CGFloat = 76
+        /// Balanced empty-state body height when an expanded list shrinks to "No apps found".
+        static let expandedEmptyContentHeight: CGFloat = 116
         /// Native glass contours and interaction effects draw outside their layout bounds.
         static let paletteGlassOutset: CGFloat = 4
         /// How close a dragged palette must be to the invisible vertical centre line.
@@ -377,6 +381,41 @@ enum Theme {
         static let capsule = Animation.spring(response: 0.44, dampingFraction: 0.62)
         /// The buttons barely overshoot: the last rests on the window's edge, which would clip it.
         static let button = Animation.spring(response: 0.44, dampingFraction: 0.86)
+    }
+
+    enum PaletteMotion {
+        /// Fast, slightly bouncy spring (~2% overshoot) for expanding and dynamic height resizes.
+        static let expandResponse: TimeInterval = 0.26
+        static let expandDamping = 0.78
+        /// Tighter spring for retracting expanded back onto compact bar or compact widgets.
+        static let collapseResponse: TimeInterval = 0.25
+        static let collapseDamping = 0.86
+        /// Only rows in the initial viewport stagger; rows scrolled in later appear at once.
+        static let maxStaggeredRows = 12
+        static let entryStagger: TimeInterval = 0.015
+        static let entryOffset: CGFloat = 10
+        static let entryScale: CGFloat = 0.975
+        static let entrySpring = Animation.spring(response: 0.28, dampingFraction: 0.74)
+        static let entryOpacity = Animation.easeOut(duration: 0.14)
+        /// Live typing updates: fast, subtle entrance for newly appearing and repositioned rows.
+        static let updateStagger: TimeInterval = 0.010
+        static let updateOffset: CGFloat = 6
+        static let updateScale: CGFloat = 0.985
+        static let updateSpring = Animation.spring(response: 0.22, dampingFraction: 0.76)
+        static let updateOpacity = Animation.easeOut(duration: 0.11)
+        /// Floating glass controls bloom once the expanding surface clears the search row.
+        static let bottomBarDelay: TimeInterval = 0.045
+        static let bottomBarScale: CGFloat = 0.92
+        static let bottomBarOffset: CGFloat = 6
+        static let bottomBarSpring = Animation.spring(response: 0.30, dampingFraction: 0.72)
+        static let bottomBarOpacity = Animation.easeOut(duration: 0.16)
+        /// Non-launcher screens glide in as one unit when expanding or switching modes.
+        static let screenOffset: CGFloat = 8
+        static let screenScale: CGFloat = 0.985
+        static let screenSpring = Animation.spring(response: 0.28, dampingFraction: 0.76)
+        static let screenOpacity = Animation.easeOut(duration: 0.14)
+        /// Past AppKit's close animation, so resetting entries to hidden is never seen on dismiss.
+        static let resetAfterHide: TimeInterval = 0.3
     }
 
     enum MenuMotion {
